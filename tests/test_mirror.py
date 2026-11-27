@@ -1890,3 +1890,26 @@ def test_a_symlink_is_listed_no_further_than_the_walk_would(tmp_path):
 
     assert listed is not None
     assert not any(e.path.endswith("/self") for e in listed.entries)
+
+
+def test_live_mirror_caps_newest_times_across_cycles_without_blocking_final_pull(backend, store):
+    """Repeated live cycles must not copy newest times past the session-wide live cap,
+    while the end-of-solve pull (`live=False`) still brings everything (#99)."""
+    workspace(backend, (f"{HOME}/case/1/U", 600))
+    browser = browser_for(backend, store)
+
+    first = mirror.sync(browser, live=True, live_bytes=1_000)
+    assert any(p.name == "U" for p in first.pulled)
+
+    # Next cycle writes a newer time (2/); 600 + 600 = 1200 > 1000 cap.
+    workspace(backend, (f"{HOME}/case/1/U", 600), (f"{HOME}/case/2/U", 600))
+    second = mirror.sync(browser, live=True, live_bytes=1_000)
+    assert not any(p.name == "U" and p.parent.name == "2" for p in second.pulled)
+    assert any(
+        s.path.endswith("/case/2/U") and "kept by live mirror" in s.reason
+        for s in second.skipped
+    )
+
+    # End-of-solve sync (live=False) still pulls 2/U.
+    final = mirror.sync(browser, everything=True, live=False)
+    assert any(p.name == "U" and p.parent.name == "2" for p in final.pulled)

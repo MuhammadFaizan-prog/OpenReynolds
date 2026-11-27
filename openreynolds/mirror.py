@@ -163,6 +163,13 @@ sessions, and a long transient solve writes far more than that: five hundred
 writes of a 100 MB time is 50 GB. Past this the earlier times stay on the instance,
 named in the report; the newest time still comes every cycle."""
 
+LIVE_BYTES = 2 * 1024 * 1024 * 1024
+"""Total bytes of time directories (newest and earlier) one live session keeps on disk.
+
+Without this, each live cycle copies the newest written time directory with no
+session-wide limit, so a transient solve writing hundreds of times can still fill
+a shared runner disk (#99). The end-of-solve pull (`live=False`) is unaffected."""
+
 EARLIER_TIME = "an earlier time directory"
 """The start of the reason a live cycle gives for a time it has not copied yet."""
 
@@ -433,6 +440,17 @@ def _live_verdict(
     return None, None
 
 
+def _newest_time_of(relative: str, newest: dict[str, str]) -> str | None:
+    """The newest time directory name when `relative` sits inside one, else None."""
+    parts = relative.split("/")
+    for index, part in enumerate(parts[:-1]):
+        if _is_time_directory(part):
+            case = "/".join(parts[:index])
+            if newest.get(case) == part:
+                return part
+    return None
+
+
 PRIORITY_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg")
 
 
@@ -521,6 +539,7 @@ def sync(
     background: bool = False,
     max_file_bytes: int = MAX_FILE_BYTES,
     max_total_bytes: int = MAX_TOTAL_BYTES,
+    live_bytes: int = LIVE_BYTES,
     refused: dict[str, str] | None = None,
     gate: "Gate | None" = None,
     stopping: Callable[[], bool] | None = None,
@@ -546,7 +565,7 @@ def sync(
     """
     started = time.monotonic()
     report = _sync(browser, path, everything, live, background, max_file_bytes,
-                   max_total_bytes, refused, gate, stopping)
+                   max_total_bytes, refused, gate, stopping, live_bytes=live_bytes)
     report.seconds = time.monotonic() - started
     return report
 
@@ -562,6 +581,7 @@ def _sync(
     refused: dict[str, str] | None,
     gate: "Gate | None",
     stopping: Callable[[], bool] | None = None,
+    live_bytes: int = LIVE_BYTES,
 ) -> MirrorReport:
     store = browser.store
     if store is None:
@@ -622,7 +642,7 @@ def _sync(
 
     now, times = _wanted(
         entries, root, report, everything, max_file_bytes, live=live, refused=refused,
-        earlier_times=gate is not None,
+        earlier_times=gate is not None, live_bytes=live_bytes,
     )
     wanted, backfill = _within_budget(now, times, report, max_total_bytes)
     _pull(browser, wanted, backfill, report, refused=refused, gate=gate)
@@ -676,6 +696,7 @@ def _wanted(
     live: bool = False,
     refused: dict[str, str] | None = None,
     earlier_times: bool = False,
+    live_bytes: int = LIVE_BYTES,
 ) -> tuple[list[Entry], list[tuple[str, list[Entry]]]]:
     """Files worth asking for: not filtered out, not too big, not already here, and
     not refused by the service already this session. Returned in two parts: the rest,
@@ -690,11 +711,14 @@ def _wanted(
     earlier: dict[tuple[str, str], list[Entry]] = {}
     blocked: set[tuple[str, str]] = set()
     earlier_here = 0
+    newest_here = 0
+    newest_pending = 0
     for entry in entries:
         if entry.is_dir:
             continue
         relative = _relative(entry.path, root)
         held = None
+        newest_dir = None
         if live:
             reason, held = _live_verdict(relative, newest)
             if held is not None and _COLLATED_DIR.match(held[0].rsplit("/", 1)[-1]):
@@ -703,7 +727,17 @@ def _wanted(
             elif held is not None and earlier_times:
                 reason = None
             else:
+                if held is not None:
+                    # Even when earlier_times=False, an earlier time copied in a
+                    # prior cycle still occupies disk in the mirror (#99).
+                    try:
+                        if local_for(report.local_dir, entry.path).exists():
+                            earlier_here += entry.size
+                    except OutsideMirror:
+                        pass
                 held = None
+            if reason is None and held is None:
+                newest_dir = _newest_time_of(relative, newest)
         elif everything:
             reason = None
         else:
@@ -748,10 +782,23 @@ def _wanted(
             report.unchanged += 1
             if held is not None:
                 earlier_here += entry.size
+            elif newest_dir is not None:
+                newest_here += entry.size
             continue
         if held is not None:
             earlier.setdefault(held, []).append(entry)
             continue
+        if newest_dir is not None and newest_here + earlier_here + newest_pending + entry.size > live_bytes:
+            report.skipped.append(
+                Skip(
+                    entry.path,
+                    f"newest time ({newest_dir}/), past the {human(live_bytes)} kept by live mirror",
+                    entry.size,
+                )
+            )
+            continue
+        if newest_dir is not None:
+            newest_pending += entry.size
         wanted.append(entry)
     for key in blocked:
         for entry in earlier.pop(key, []):
@@ -759,11 +806,15 @@ def _wanted(
                 entry.path, f"{EARLIER_TIME} ({key[1]}/), held back with a file of it",
                 entry.size,
             ))
-    return wanted, _earlier_within(earlier, earlier_here, report)
+    earlier_cap = min(EARLIER_BYTES, max(0, live_bytes - newest_here - newest_pending))
+    return wanted, _earlier_within(earlier, earlier_here, report, max_kept=earlier_cap)
 
 
 def _earlier_within(
-    earlier: dict[tuple[str, str], list[Entry]], here: int, report: MirrorReport
+    earlier: dict[tuple[str, str], list[Entry]],
+    here: int,
+    report: MirrorReport,
+    max_kept: int = EARLIER_BYTES,
 ) -> list[tuple[str, list[Entry]]]:
     """The earlier time directories this cycle copies, newest first, whole: each
     one's name and files, so the sync budget can keep each one whole too.
@@ -775,7 +826,7 @@ def _earlier_within(
     `EARLIER_BYTES` once the ones already here are counted (`here`). The rest are
     named in the report and asked for again next cycle."""
     cycle_left = EARLIER_BYTES_PER_CYCLE
-    kept_left = EARLIER_BYTES - here
+    kept_left = max_kept - here
     taken: list[tuple[str, list[Entry]]] = []
     # Newest first within each case, and the cases taken in turn: a steady case's
     # times are iteration counts in the thousands and a transient one's are seconds,
